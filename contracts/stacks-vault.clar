@@ -195,3 +195,189 @@
         )
     )
 )
+
+;; UNSTAKING OPERATIONS
+
+(define-public (initiate-unstake (amount uint))
+    (let
+        (
+            (staking-position (unwrap! (map-get? StakingPositions tx-sender) ERR-NO-STAKE))
+            (current-amount (get amount staking-position))
+        )
+        (asserts! (>= current-amount amount) ERR-INSUFFICIENT-STX)
+        (asserts! (is-none (get cooldown-start staking-position)) ERR-COOLDOWN-ACTIVE)
+        
+        ;; Start cooldown period
+        (map-set StakingPositions
+            tx-sender
+            (merge staking-position
+                {
+                    cooldown-start: (some stacks-block-height)
+                }
+            )
+        )
+        (ok true)
+    )
+)
+
+(define-public (complete-unstake)
+    (let
+        (
+            (staking-position (unwrap! (map-get? StakingPositions tx-sender) ERR-NO-STAKE))
+            (cooldown-start (unwrap! (get cooldown-start staking-position) ERR-NOT-AUTHORIZED))
+        )
+        (asserts! (>= (- stacks-block-height cooldown-start) (var-get cooldown-period)) ERR-COOLDOWN-ACTIVE)
+        
+        ;; Return staked STX to user
+        (try! (as-contract (stx-transfer? (get amount staking-position) tx-sender tx-sender)))
+        
+        ;; Remove staking position
+        (map-delete StakingPositions tx-sender)
+        
+        (ok true)
+    )
+)
+
+;; DAO GOVERNANCE SYSTEM
+
+(define-public (create-proposal (description (string-utf8 256)) (voting-period uint))
+    (let
+        (
+            (user-position (unwrap! (map-get? UserPositions tx-sender) ERR-NOT-AUTHORIZED))
+            (proposal-id (+ (var-get proposal-count) u1))
+        )
+        (asserts! (>= (get voting-power user-position) u1000000) ERR-NOT-AUTHORIZED)
+        (asserts! (is-valid-description description) ERR-INVALID-PROTOCOL)
+        (asserts! (is-valid-voting-period voting-period) ERR-INVALID-PROTOCOL)
+        
+        (map-set Proposals { proposal-id: proposal-id }
+            {
+                creator: tx-sender,
+                description: description,
+                start-block: stacks-block-height,
+                end-block: (+ stacks-block-height voting-period),
+                executed: false,
+                votes-for: u0,
+                votes-against: u0,
+                minimum-votes: u1000000
+            }
+        )
+        
+        (var-set proposal-count proposal-id)
+        (ok proposal-id)
+    )
+)
+
+(define-public (vote-on-proposal (proposal-id uint) (vote-for bool))
+    (let
+        (
+            (proposal (unwrap! (map-get? Proposals { proposal-id: proposal-id }) ERR-INVALID-PROTOCOL))
+            (user-position (unwrap! (map-get? UserPositions tx-sender) ERR-NOT-AUTHORIZED))
+            (voting-power (get voting-power user-position))
+            (max-proposal-id (var-get proposal-count))
+        )
+        (asserts! (< stacks-block-height (get end-block proposal)) ERR-NOT-AUTHORIZED)
+        (asserts! (and (> proposal-id u0) (<= proposal-id max-proposal-id)) ERR-INVALID-PROTOCOL)
+        
+        ;; Record vote with user's voting power
+        (map-set Proposals { proposal-id: proposal-id }
+            (merge proposal
+                {
+                    votes-for: (if vote-for (+ (get votes-for proposal) voting-power) (get votes-for proposal)),
+                    votes-against: (if vote-for (get votes-against proposal) (+ (get votes-against proposal) voting-power))
+                }
+            )
+        )
+        (ok true)
+    )
+)
+
+;; EMERGENCY CONTROLS
+
+(define-public (pause-contract)
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+        (var-set contract-paused true)
+        (ok true)
+    )
+)
+
+(define-public (resume-contract)
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+        (var-set contract-paused false)
+        (ok true)
+    )
+)
+
+;; READ-ONLY FUNCTIONS
+
+(define-read-only (get-contract-owner)
+    (ok CONTRACT-OWNER)
+)
+
+(define-read-only (get-stx-pool)
+    (ok (var-get stx-pool))
+)
+
+(define-read-only (get-proposal-count)
+    (ok (var-get proposal-count))
+)
+
+;; INTERNAL HELPER FUNCTIONS
+
+(define-private (get-tier-info (stake-amount uint))
+    (if (>= stake-amount u10000000)
+        {tier-level: u3, reward-multiplier: u200}
+        (if (>= stake-amount u5000000)
+            {tier-level: u2, reward-multiplier: u150}
+            {tier-level: u1, reward-multiplier: u100}
+        )
+    )
+)
+
+(define-private (calculate-lock-multiplier (lock-period uint))
+    (if (>= lock-period u8640)     ;; 60-day lock = 1.5x rewards
+        u150                       
+        (if (>= lock-period u4320) ;; 30-day lock = 1.25x rewards
+            u125                   
+            u100                   ;; No lock = base rewards
+        )
+    )
+)
+
+(define-private (calculate-rewards (user principal) (blocks uint))
+    (let
+        (
+            (staking-position (unwrap! (map-get? StakingPositions user) u0))
+            (user-position (unwrap! (map-get? UserPositions user) u0))
+            (stake-amount (get amount staking-position))
+            (base-rate (var-get base-reward-rate))
+            (multiplier (get rewards-multiplier user-position))
+        )
+        ;; Calculate compound rewards based on time and multipliers
+        (/ (* (* (* stake-amount base-rate) multiplier) blocks) u14400000)
+    )
+)
+
+(define-private (is-valid-description (desc (string-utf8 256)))
+    (and 
+        (>= (len desc) u10)
+        (<= (len desc) u256)
+    )
+)
+
+(define-private (is-valid-lock-period (lock-period uint))
+    (or 
+        (is-eq lock-period u0)      ;; No lock
+        (is-eq lock-period u4320)   ;; 30 days
+        (is-eq lock-period u8640)   ;; 60 days
+    )
+)
+
+(define-private (is-valid-voting-period (period uint))
+    (and 
+        (>= period u100)    ;; Minimum 100 blocks
+        (<= period u2880)   ;; Maximum 2880 blocks
+    )
+)
